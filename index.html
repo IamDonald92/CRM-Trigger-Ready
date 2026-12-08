@@ -249,9 +249,16 @@ function refreshSyncLabel(){
 }
 let pushSeq=0;
 /* send everything to the Sheet NOW. Pending flag only clears if no newer edit happened meanwhile. */
+let pushing=false, pushAgain=false;
 async function pushNow(){
   if(!config.url)return false;
   clearTimeout(pushT);
+  if(pushing){pushAgain=true;return true;}   // one send at a time; the next one waits for the Sheet's answer
+  pushing=true;
+  try{ return await pushOnce(); }
+  finally{ pushing=false; if(pushAgain){pushAgain=false; if(isPending())pushNow();} }
+}
+async function pushOnce(){
   const dirty=leads.filter(isDirty), sentDeleted=getDeleted();
   if(!dirty.length&&!sentDeleted.length){refreshSyncLabel();return true;}
   const seq=++pushSeq;
@@ -264,20 +271,20 @@ async function pushNow(){
   try{
     const res=await fetch(config.url,opts);
     const j=await res.json();
-    if(!j||!j.ok)throw new Error((j&&j.error)||"no ok");
+    if(!j||!j.ok||!Array.isArray(j.leads))throw new Error((j&&j.error)||"no ok");
     const clash={};(j.conflicts||[]).forEach(c=>clash[c.id]=true);
     // a clashed lead: the Sheet kept the newer copy; drop this device's edit (it is parked in the Conflicts tab)
-    leads.forEach(function(l){ if(clash[l.id]&&l.rev===sentRev[l.id])l.rev=0; });
+    leads.forEach(function(l){ if(clash[l.id])l.rev=0; });   // the Sheet's copy wins; this device's version is in the Conflicts tab
     mergeFromServer(j.leads||[],sentRev);
     const left=getDeleted().filter(x=>sentDeleted.indexOf(x)<0);try{localStorage.setItem(DKEY,JSON.stringify(left));}catch(e){}
     saveLocal();
-    if(!openId)render();
+    if(!openId||(j.conflicts&&j.conflicts.length))render();   // redraw so the screen never shows text the Sheet did not keep
     if(j.conflicts&&j.conflicts.length){
       const names=j.conflicts.map(c=>c.name||"a lead").join(", ");
       setSync("err","Clash: "+names);
       flag("Changed elsewhere first: "+names+". Kept the newer one, yours is in the Conflicts tab");
     } else if(seq===pushSeq) refreshSyncLabel();
-    if(isPending())pushToSheet();
+    if(isPending())pushAgain=true;
     return true;
   }catch(e){ setSync("err","Not saved to Sheet, will retry"); clearTimeout(pushT); pushT=setTimeout(pushNow,15000); return false; }
 }
