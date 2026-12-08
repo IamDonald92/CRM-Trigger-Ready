@@ -215,8 +215,30 @@ function setSync(state,txt){
   t.textContent=txt;
 }
 const PKEY="tr-crm-pending";
-function isPending(){try{return localStorage.getItem(PKEY)==="1";}catch(e){return false;}}
-function setPending(v){try{v?localStorage.setItem(PKEY,"1"):localStorage.removeItem(PKEY);}catch(e){}}
+/* v4: a lead is unsaved when this device changed it after it last heard from the Sheet */
+function isDirty(l){return l.rev>l.srv;}
+function isPending(){return leads.some(isDirty)||getDeleted().length>0;}
+function setPending(v){try{localStorage.removeItem(PKEY);}catch(e){}}   // kept for old calls, no longer used
+function stamp(l){l.updated=today();l.rev=Math.max(Date.now(),(l.rev||0)+1);}
+/* take the Sheet's list, but keep any lead this device changed and has not yet saved */
+function mergeFromServer(list,sentRev){
+  sentRev=sentRev||{};
+  const local={};leads.forEach(l=>local[l.id]=l);
+  const seen={};
+  const out=list.map(function(o){
+    const s=normalise(o); s.srv=s.rev; seen[s.id]=true;
+    const mine=local[s.id];
+    if(mine&&isDirty(mine)){
+      if(mine.rev===s.rev)return s;                          // the Sheet now holds exactly my edit: saved
+      if(sentRev[s.id]===s.rev)mine.srv=s.rev;               // my earlier edit was saved, and I've typed more since
+      return mine;                                           // otherwise keep my unsaved edit, still based on what I last saw
+    }
+    return s;
+  });
+  const dead=getDeleted();
+  leads.forEach(function(l){ if(!seen[l.id]&&isDirty(l)&&dead.indexOf(l.id)<0)out.unshift(l); }); // new, not yet saved
+  leads=out;
+}
 const DKEY="tr-crm-deleted";
 function getDeleted(){try{return JSON.parse(localStorage.getItem(DKEY)||"[]");}catch(e){return [];}}
 function markDeleted(id){const d=getDeleted();if(d.indexOf(id)<0)d.push(id);try{localStorage.setItem(DKEY,JSON.stringify(d));}catch(e){}}
@@ -230,18 +252,34 @@ let pushSeq=0;
 async function pushNow(){
   if(!config.url)return false;
   clearTimeout(pushT);
+  const dirty=leads.filter(isDirty), sentDeleted=getDeleted();
+  if(!dirty.length&&!sentDeleted.length){refreshSyncLabel();return true;}
   const seq=++pushSeq;
-  const sentDeleted=getDeleted();
-  const body=JSON.stringify({token:config.token,action:"save",leads:leads,deleted:sentDeleted});
-  const opts={method:"POST",mode:"no-cors",body:body};
-  if(body.length<60000)opts.keepalive=true;   // lets the send finish even if you switch to WhatsApp
-  setSync("busy","Syncing…");
+  const sentRev={};dirty.forEach(l=>sentRev[l.id]=l.rev);
+  const payload=dirty.map(l=>Object.assign({},l,{base:l.srv}));
+  const body=JSON.stringify({token:config.token,action:"merge",leads:payload,deleted:sentDeleted});
+  const opts={method:"POST",body:body};          // plain text body: Google returns a reply we can read
+  if(body.length<60000)opts.keepalive=true;     // lets the send finish even if you switch to WhatsApp
+  setSync("busy","Saving…");
   try{
-    await fetch(config.url,opts);
-    if(seq===pushSeq){setPending(false);setSync("ok","Synced");
-      const left=getDeleted().filter(x=>sentDeleted.indexOf(x)<0);try{localStorage.setItem(DKEY,JSON.stringify(left));}catch(e){}}
+    const res=await fetch(config.url,opts);
+    const j=await res.json();
+    if(!j||!j.ok)throw new Error((j&&j.error)||"no ok");
+    const clash={};(j.conflicts||[]).forEach(c=>clash[c.id]=true);
+    // a clashed lead: the Sheet kept the newer copy; drop this device's edit (it is parked in the Conflicts tab)
+    leads.forEach(function(l){ if(clash[l.id]&&l.rev===sentRev[l.id])l.rev=0; });
+    mergeFromServer(j.leads||[],sentRev);
+    const left=getDeleted().filter(x=>sentDeleted.indexOf(x)<0);try{localStorage.setItem(DKEY,JSON.stringify(left));}catch(e){}
+    saveLocal();
+    if(!openId)render();
+    if(j.conflicts&&j.conflicts.length){
+      const names=j.conflicts.map(c=>c.name||"a lead").join(", ");
+      setSync("err","Clash: "+names);
+      flag("Changed elsewhere first: "+names+". Kept the newer one, yours is in the Conflicts tab");
+    } else if(seq===pushSeq) refreshSyncLabel();
+    if(isPending())pushToSheet();
     return true;
-  }catch(e){ setSync("err","Not saved to Sheet, will retry"); return false; }
+  }catch(e){ setSync("err","Not saved to Sheet, will retry"); clearTimeout(pushT); pushT=setTimeout(pushNow,15000); return false; }
 }
 function pushToSheet(){
   if(!config.url)return;
@@ -264,10 +302,9 @@ async function pullFromSheet(showStatus){
     const res=await fetch(config.url+"?token="+encodeURIComponent(config.token)+"&t="+Date.now());
     const j=await res.json();
     if(j&&j.leads){
-      if(isPending()){ await pushNow(); if(showStatus)st.textContent="Sent this device's unsaved edits first. Pull again to refresh."; return true; }
-      leads=j.leads.map(normalise);
+      mergeFromServer(j.leads);
       saveLocal();render();
-      setSync("ok","Synced");
+      if(isPending())pushToSheet(); else setSync("ok","Synced");
       if(showStatus)st.textContent="Pulled "+leads.length+" leads from your Sheet ✓";
       return true;
     }
@@ -298,13 +335,14 @@ function normalise(o){
   if(!l.status)l.status="new";
   l.status=String(l.status).toLowerCase();   // fold case so 'New' from any source matches the 'new' stage
   l.tier=String(l.tier).toLowerCase();
+  l.rev=Number(o.rev)||0;   // when this lead was last changed (Sheet or this device)
+  l.srv=(o.srv!==undefined)?(Number(o.srv)||0):0;   // the Sheet revision this device last saw
   return l;
 }
 
 /* ---------- persistence entry ---------- */
 function save(){
   saveLocal();        // write to device immediately, never lose a keystroke
-  setPending(true);
   flag();
   if(config.url)setSync("busy","Not yet saved to Sheet");
   pushToSheet();      // single short debounce, and flushed instantly if you leave the app
@@ -312,11 +350,12 @@ function save(){
 /* read EVERY field of a card straight from the screen and store it — the reliable save */
 function commitCard(id){
   const l=find(id); if(!l) return;
+  let changed=false;
   document.querySelectorAll('[data-f][data-id="'+id+'"]').forEach(function(el){
-    l[el.dataset.f]=el.value;
+    if(String(l[el.dataset.f]==null?"":l[el.dataset.f])!==el.value){l[el.dataset.f]=el.value;changed=true;}
   });
-  l.updated=today();
-  saveLocal(); setPending(true);
+  if(changed)stamp(l);          // only a real change counts; pressing Save on an untouched card changes nothing
+  saveLocal();
   pushToSheet();
   flag("Saved ✓");
   // refresh the header (name, tier dot, status pill) in place without wiping the form
@@ -477,7 +516,7 @@ function render(){renderStats();renderChips();renderList();refreshSyncLabel();}
 
 /* ---------- events ---------- */
 document.getElementById("addBtn").addEventListener("click",()=>{
-  const l=normalise({id:uid(),tier:"warm",status:"new"});
+  const l=normalise({id:uid(),tier:"warm",status:"new"});stamp(l);
   leads.unshift(l);openId=l.id;filter="all";save();render();
   window.scrollTo({top:0,behavior:"smooth"});
 });
@@ -492,13 +531,14 @@ document.body.addEventListener("click",e=>{
     if(l&&!l.name&&!l.phone&&!l.party&&!l.details){markDeleted(id);leads=leads.filter(x=>x.id!==id);}
     openId=null;render();}
   else if(act==="touch"){commitCard(id);const l=find(id);l.lastTouch=today();if(l.status==="new")l.status="contacted";
-    l.nextFollow=addDays(TIER_DAYS[l.tier]||4);l.updated=today();save();render();}
-  else if(act==="booked"){commitCard(id);const l=find(id);l.status="booked";l.updated=today();save();render();}
+    l.nextFollow=addDays(TIER_DAYS[l.tier]||4);stamp(l);save();render();}
+  else if(act==="booked"){commitCard(id);const l=find(id);l.status="booked";stamp(l);save();render();}
   else if(act==="del"){const l=find(id);if(confirm(`Delete ${l.name||"this lead"}?`)){markDeleted(id);leads=leads.filter(x=>x.id!==id);save();render();}}
 });
 document.body.addEventListener("input",e=>{
   const f=e.target.closest("[data-f]");if(!f)return;const l=find(f.dataset.id);if(!l)return;
-  l[f.dataset.f]=f.value;l.updated=today();save();
+  if(String(l[f.dataset.f]==null?"":l[f.dataset.f])===f.value)return;
+  l[f.dataset.f]=f.value;stamp(l);save();
   // reflect the name in the card header live, without a re-render that would wipe fields
   if(f.dataset.f==="name"){
     const card=f.closest(".lead"); const nm=card&&card.querySelector(".lname");
@@ -508,7 +548,8 @@ document.body.addEventListener("input",e=>{
 document.body.addEventListener("change",e=>{
   const f=e.target.closest("[data-f]");if(!f)return;const l=find(f.dataset.id);if(!l)return;
   // selects on iOS fire 'change' but not 'input' — save the value here so it persists
-  l[f.dataset.f]=f.value;l.updated=today();
+  if(String(l[f.dataset.f]==null?"":l[f.dataset.f])===f.value)return;   // already saved by 'input'
+  l[f.dataset.f]=f.value;stamp(l);
   if(f.dataset.f==="status"&&f.value!=="new"){
     l.lastTouch=today();
     if(["contacted","talking","hold"].includes(f.value))l.nextFollow=addDays(TIER_DAYS[l.tier]||4);
@@ -548,7 +589,8 @@ document.getElementById("cfgPull").addEventListener("click",()=>{
 
 /* ---------- boot ---------- */
 loadLocal();render();
-if(config.url){ if(isPending()){pushNow().then(()=>pullFromSheet(false));} else pullFromSheet(false); }
+try{localStorage.removeItem(PKEY);}catch(e){}   // old-version flag, no longer used
+if(config.url){ pullFromSheet(false); }   // always load the Sheet first; this device's unsaved edits are kept and sent after
 
 /* ---------- search ---------- */
 (function(){
