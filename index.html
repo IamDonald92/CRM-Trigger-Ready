@@ -76,6 +76,18 @@
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
   .lead.open .lmeta .party{-webkit-line-clamp:99;}
   textarea.notes{min-height:120px;}
+  .hint{font-size:12px;color:var(--dim);margin:-2px 0 10px;line-height:1.5;}
+  .hint b{color:var(--ink);}
+  select.need{border-color:var(--red);}
+  input:disabled,select:disabled{opacity:.45;}
+  .lmeta .ok{color:var(--booked);font-weight:600;}
+  .warnbar{background:var(--card);border:1px solid var(--warm);color:var(--warm);border-radius:9px;padding:10px 12px;font-size:13px;margin-bottom:12px;line-height:1.45;}
+  .nums{width:100%;border-collapse:collapse;font-size:13px;margin:4px 0 18px;}
+  .nums th{font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em;text-align:right;padding:6px 4px;border-bottom:1px solid var(--rule);}
+  .nums td{padding:7px 4px;border-bottom:1px solid var(--rule);text-align:right;font-variant-numeric:tabular-nums;}
+  .nums th:first-child,.nums td:first-child{text-align:left;}
+  .nums tr.subrow td{color:var(--dim);border-bottom-style:dotted;} .nums tr.subrow td:first-child{padding-left:16px;}
+  .sheet h3{font-size:14px;margin:6px 0 2px;}
 
   .edit{border-top:1px solid var(--rule);padding:12px 13px;background:var(--card2);display:none;}
   .lead.open .edit{display:block;}
@@ -154,6 +166,7 @@
     <input id="searchBox" type="search" placeholder="Search name, phone, party, quote..." autocomplete="off">
     <button id="searchClear" type="button" title="Clear">&times;</button>
   </div>
+  <div class="warnbar" id="warnbar" style="display:none">The new boxes (source and deposit) are switched off until the Apps Script step is finished. Everything else works as normal.</div>
   <div class="stats" id="stats"></div>
   <div class="chips" id="chips"></div>
   <div id="list"></div>
@@ -178,6 +191,10 @@
   </div>
 </div>
 
+<div class="overlay" id="numOverlay"><div class="sheet"><div id="numBody"></div>
+  <div class="actrow"><button class="btn ghost" id="numClose">Close</button></div></div></div>
+<datalist id="adList"></datalist>
+
 <script>
 const LKEY="tr-crm-leads", CKEY="tr-crm-config";
 const uid=()=>Math.random().toString(36).slice(2,9);
@@ -191,9 +208,18 @@ const TIER_DAYS={hot:2,warm:4,cool:7};
 const STATUS={
   new:{label:"New",color:"#4a4d55"},contacted:{label:"Contacted",color:"#4a6785"},
   talking:{label:"In convo",color:"#5C8AA6"},hold:{label:"Pencil-hold",color:"var(--hold)"},
-  booked:{label:"Booked ✓",color:"var(--booked)"},lost:{label:"Lost",color:"var(--lost)"}
+  booked:{label:"Booked ✓",color:"var(--booked)"},completed:{label:"Completed",color:"#7C8CF8"},lost:{label:"Lost",color:"var(--lost)"}
 };
-const FIELDS=["id","name","phone","tier","status","party","details","partyDate","lastTouch","nextFollow","quote","lostReason","updated"];
+const FIELDS=["id","name","phone","tier","status","party","details","partyDate","lastTouch","nextFollow","quote","lostReason","updated","source","sourceDetail","depositDue","depositPaid"];
+/* same wording as the LOST REASON line in the WhatsApp notes, so both can be counted together */
+const LOST_REASONS=["Price","Date","Group fell through","No budget","Chose other activity","No reply after quote","No reply before quote","Not our customer","Other (see notes)"];
+const SOURCES=["Facebook or Instagram ad","TikTok","Google","Website","WhatsApp status","Referral","Returning client","Other"];
+const INVITE_DAYS=30;   // after a session is completed, invite them back this many days later
+/* v5: the new boxes only open once the Apps Script says it can save them */
+const VKEY="tr-crm-v5";
+let v5ok=false; try{v5ok=localStorage.getItem(VKEY)==="1";}catch(e){}
+function noteVersion(j){const v=Number(j&&j.v)>=5; if(v!==v5ok){v5ok=v;try{localStorage.setItem(VKEY,v?"1":"0");}catch(e){} return true;} return false;}
+function boxesOn(){return !config.url||v5ok;}
 
 let leads=[], config={url:"",token:""}, filter="new", search="", openId=null, saveT=null, pushT=null;
 function find(id){return leads.find(function(l){return l.id===id;});}
@@ -272,6 +298,7 @@ async function pushOnce(){
     const res=await fetch(config.url,opts);
     const j=await res.json();
     if(!j||!j.ok||!Array.isArray(j.leads))throw new Error((j&&j.error)||"no ok");
+    if(noteVersion(j)&&openId){commitQuiet(openId);render();}
     const clash={};(j.conflicts||[]).forEach(c=>clash[c.id]=true);
     // a clashed lead: the Sheet kept the newer copy; drop this device's edit (it is parked in the Conflicts tab)
     leads.forEach(function(l){ if(clash[l.id])l.rev=0; });   // the Sheet's copy wins; this device's version is in the Conflicts tab
@@ -309,6 +336,7 @@ async function pullFromSheet(showStatus){
     const res=await fetch(config.url+"?token="+encodeURIComponent(config.token)+"&t="+Date.now());
     const j=await res.json();
     if(j&&j.leads){
+      noteVersion(j);
       mergeFromServer(j.leads);
       saveLocal();render();
       if(isPending())pushToSheet(); else setSync("ok","Synced");
@@ -323,7 +351,7 @@ async function pullFromSheet(showStatus){
   }
   return false;
 }
-const DATE_FIELDS=["partyDate","lastTouch","nextFollow","updated"];
+const DATE_FIELDS=["partyDate","lastTouch","nextFollow","updated","depositDue"];
 function cleanDate(v){
   if(!v)return "";
   v=String(v);
@@ -354,6 +382,13 @@ function save(){
   if(config.url)setSync("busy","Not yet saved to Sheet");
   pushToSheet();      // single short debounce, and flushed instantly if you leave the app
 }
+/* keep what is typed on screen before a redraw */
+function commitQuiet(id){
+  const l=find(id);if(!l)return;let ch=false;
+  document.querySelectorAll('[data-f][data-id="'+id+'"]').forEach(function(el){
+    if(String(l[el.dataset.f]==null?"":l[el.dataset.f])!==el.value){l[el.dataset.f]=el.value;ch=true;}});
+  if(ch)stamp(l);
+}
 /* read EVERY field of a card straight from the screen and store it — the reliable save */
 function commitCard(id){
   const l=find(id); if(!l) return;
@@ -378,14 +413,42 @@ function commitCard(id){
 
 /* ---------- helpers ---------- */
 function isDue(l){
-  if(l.status==="booked"||l.status==="lost")return false;
+  if(l.status==="lost")return false;
   if(l.status==="new")return true;
-  return l.nextFollow && l.nextFollow<=today();
+  if(l.nextFollow && l.nextFollow<=today())return true;   // booked and completed clients count too
+  return depLate(l);
+}
+/* deposit date has arrived and nothing is paid */
+function depLate(l){return ["contacted","talking","hold"].includes(l.status)&&!!l.depositDue&&l.depositDue<=today()&&!num(l.depositPaid);}
+/* a year typed wrong, like 2926 */
+function badDate(l){if(!l.partyDate)return false;const y=+l.partyDate.slice(0,4),n=new Date().getFullYear();return y>n+2||y<n-3;}
+/* booked, but the session day is behind us: finish it off or give it a new date */
+function toClose(l){return l.status==="booked"&&!!l.partyDate&&(badDate(l)||l.partyDate<today());}
+function upcoming(l){return l.status==="booked"&&!toClose(l);}
+function dayBefore(d){const x=new Date(d+"T12:00:00");x.setDate(x.getDate()-1);return ymd(x);}
+/* one place that decides what a status change does to the dates */
+function setStatus(l,st){
+  l.status=st;
+  if(["contacted","talking","hold"].includes(st)){
+    if(!l.lastTouch)l.lastTouch=today();
+    if(!l.nextFollow||l.nextFollow<=today())l.nextFollow=addDays(TIER_DAYS[l.tier]||4);
+  }else if(st==="booked"){
+    if(l.partyDate&&!badDate(l)&&l.partyDate>today()){const d=dayBefore(l.partyDate);l.nextFollow=d>today()?d:today();}   // reminder the day before
+  }else if(st==="completed"){
+    if(!l.nextFollow||l.nextFollow<=today())l.nextFollow=addDays(INVITE_DAYS);
+  }
+}
+function moneyHint(l){
+  const q=num(l.quote),p=num(l.depositPaid);
+  if(!q)return "Add a quote to see the deposit and balance.";
+  if(!p)return "Deposit: 25% is <b>"+pula(Math.ceil(q*.25))+"</b>, 50% is <b>"+pula(Math.ceil(q*.5))+"</b> (corporate and Lone Wolf).";
+  if(p>=q)return "<b>Paid in full.</b>"+(p>q?" That is "+pula(p-q)+" more than the quote.":"");
+  return "Balance on the day: <b>"+pula(q-p)+"</b>";
 }
 function searchMatch(l){
   if(!search)return true;
   const q=search.toLowerCase();
-  return [l.name,l.phone,l.party,l.details,l.quote,l.partyDate,l.lostReason,(STATUS[l.status]||{}).label]
+  return [l.name,l.phone,l.party,l.details,l.quote,l.partyDate,l.lostReason,l.source,l.sourceDetail,(STATUS[l.status]||{}).label]
     .some(v=>String(v||"").toLowerCase().includes(q));
 }
 function isWeb(l){ return String(l.id||"").indexOf("WEB-")===0; }
@@ -397,12 +460,14 @@ function stageMatch(l){
   if(l.id===openId)return true; // never hide the card being edited — changing its status must not eject it
   if(filter==="all")return true;
   if(filter==="due")return isDue(l);
-  if(filter==="bookings")return l.status==="hold"||l.status==="booked";
+  if(filter==="bookings")return l.status==="hold"||upcoming(l);
+  if(filter==="toclose")return toClose(l);
+  if(filter==="completed")return l.status==="completed";
   if(filter==="holds")return l.status==="hold";
   if(filter==="new")return l.status==="new";
   if(filter==="web")return isWeb(l);
-  if(filter==="booked")return l.status==="booked";
-  if(filter==="active")return l.status!=="booked"&&l.status!=="lost";
+  if(filter==="booked")return upcoming(l);
+  if(filter==="active")return !["booked","completed","lost"].includes(l.status);
   if(filter==="lost")return l.status==="lost";
   return l.tier===filter;
 }
@@ -413,41 +478,58 @@ function renderStats(){
   const fresh=leads.filter(l=>l.status==="new"),
     dueL=leads.filter(isDue),
     holdL=leads.filter(l=>l.status==="hold"),
-    bookL=leads.filter(l=>l.status==="booked");
+    bookL=leads.filter(upcoming);
+  document.getElementById("warnbar").style.display=boxesOn()?"none":"block";
   document.getElementById("stats").innerHTML=
-    [["new",fresh,"New","new"],["due",dueL,"Due now","due"],["hold",holdL,"Holds","holds"],["booked",bookL,"Booked","booked"]]
+    [["new",fresh,"New","new"],["due",dueL,"Due now","due"],["hold",holdL,"Holds","holds"],["booked",bookL,"Upcoming","booked"]]
     .map(([k,arr,l,f])=>{
       const n=arr.length, m=pula(sumQuotes(arr));
       return `<div class="stat ${filter===f?'on':''}${k==="new"&&n>0?' alert':''}" data-filter="${f}">${k==="new"&&n>0?'<span class="bell">'+n+'</span>':''}<div class="n" style="color:${k==="new"?'var(--red)':k==="due"?'var(--red)':k==="booked"?'var(--booked)':k==="hold"?'var(--hold)':'var(--ink)'}">${n}</div><div class="l">${l}</div><div class="m">${m||"&nbsp;"}</div></div>`;
     }).join("");
 }
 function renderChips(){
-  const act=l=>l.status!=="booked"&&l.status!=="lost";
+  const act=l=>!["booked","completed","lost"].includes(l.status);
   const counts={
     due:leads.filter(isDue).length,
     hot:leads.filter(l=>l.tier==="hot"&&act(l)).length,
     warm:leads.filter(l=>l.tier==="warm"&&act(l)).length,
     cool:leads.filter(l=>l.tier==="cool"&&act(l)).length,
-    bookings:leads.filter(l=>l.status==="hold"||l.status==="booked").length,
+    bookings:leads.filter(l=>l.status==="hold"||upcoming(l)).length,
+    toclose:leads.filter(toClose).length,
+    completed:leads.filter(l=>l.status==="completed").length,
     active:leads.filter(act).length,
     lost:leads.filter(l=>l.status==="lost").length,
     web:leads.filter(isWeb).length,
     all:leads.length
   };
-  const chips=[["web","Web"],["due","Due"],["hot","Hot"],["warm","Warm"],["cool","Cool"],["bookings","Bookings"],["active","Active"],["lost","Lost"],["all","All"]];
+  const chips=[["web","Web"],["due","Due"],["hot","Hot"],["warm","Warm"],["cool","Cool"],["bookings","Bookings"],["toclose","To close"],["completed","Completed"],["active","Active"],["lost","Lost"],["all","All"]];
   document.getElementById("chips").innerHTML=chips.map(([k,label])=>
-    `<button class="chip ${filter===k?'on':''}" data-filter="${k}">${label}<span class="c">${counts[k]}</span></button>`).join("");
+    `<button class="chip ${filter===k?'on':''}" data-filter="${k}">${label}<span class="c">${counts[k]}</span></button>`).join("")+`<button class="chip" data-act="numbers">Numbers</button>`;
+  document.getElementById("adList").innerHTML=[...new Set(leads.map(l=>l.sourceDetail.trim()).filter(Boolean))].sort().map(v=>`<option value="${esc(v)}">`).join("");
 }
 function dueLabel(l){
+  if(l.status==="lost")return "";
   if(l.status==="new"&&!l.lastTouch)return `<span class="due">Needs first touch</span>`;
-  if((l.status==="hold"||l.status==="booked")&&l.partyDate)return `Party: ${l.partyDate}`;
-  if(!l.nextFollow)return "";
-  const t=today();
-  if(l.nextFollow<t)return `<span class="due">Overdue · follow up</span>`;
-  if(l.nextFollow===t)return `<span class="due">Follow up today</span>`;
-  return `Next: ${l.nextFollow}`;
+  const t=today(), out=[];
+  if(badDate(l))out.push(`<span class="due">Check party date: ${esc(l.partyDate)}</span>`);
+  else if(toClose(l))out.push(`<span class="due">Session day passed (${l.partyDate}) · completed or new date?</span>`);
+  else if((l.status==="hold"||l.status==="booked")&&l.partyDate)out.push(`Party: ${l.partyDate}`);
+  if(depLate(l))out.push(`<span class="due">${l.depositDue===t?"Deposit due today":"Deposit overdue"}</span>`);
+  if(l.nextFollow&&l.nextFollow<t)out.push(`<span class="due">Overdue · ${l.status==="completed"?"invite back":"follow up"}</span>`);
+  else if(l.nextFollow===t)out.push(`<span class="due">${l.status==="completed"?"Invite back today":"Follow up today"}</span>`);
+  else if(l.nextFollow&&!out.length)out.push(`Next: ${l.nextFollow}`);
+  return out.join(" · ");
 }
-function renderList(){
+/* a dropdown that never throws away an older typed answer */
+function pick(list,val){
+  const old=val&&!list.includes(val);
+  return `<option value="">Choose…</option>`+(old?`<option value="${esc(val)}" selected>Typed before: ${esc(val)}</option>`:"")
+    +list.map(v=>`<option ${v===val?"selected":""}>${v}</option>`).join("");
+}
+/* while a card is being redrawn, Chrome can fire a late 'change' from the old box: ignore it */
+let drawing=false;
+function renderList(){ drawing=true; try{ drawList(); } finally{ drawing=false; } }
+function drawList(){
   const list=leads.filter(matchesFilter).sort((a,b)=>{
     if(filter==="bookings"){return (a.partyDate||"9999").localeCompare(b.partyDate||"9999");}
     const order={hot:0,warm:1,cool:2};
@@ -460,7 +542,8 @@ function renderList(){
   el.innerHTML=list.map(l=>{
     const t=TIERS[l.tier]||TIERS.cool, s=STATUS[l.status]||STATUS.new, open=l.id===openId;
     const ph=String(l.phone||"").replace(/[^0-9]/g,"");
-    const showLost=l.status==="lost";
+    const showLost=l.status==="lost", off=boxesOn()?"":"disabled";
+    const paid=num(l.depositPaid), bal=num(l.quote)-paid;
     return `<div class="lead ${isDue(l)?'due':''} ${open?'open':''}">
       <div class="lhead" data-act="toggle" data-id="${l.id}">
         <span class="tierdot" style="background:${t.color}"></span>
@@ -472,6 +555,7 @@ function renderList(){
         <span class="mrow">
           <span>${dueLabel(l)}</span>
           ${l.quote?`<span class="q">${pula(l.quote)}</span>`:""}
+          ${paid&&l.status!=="lost"?`<span class="ok">${bal>0?pula(paid)+" in, "+pula(bal)+" to pay":"Paid in full"}</span>`:""}
           ${l.details?`<span>${esc(l.details)}</span>`:""}
           ${l.lastTouch?`<span class="soft">Last: ${l.lastTouch}</span>`:""}
         </span>
@@ -498,10 +582,19 @@ function renderList(){
           <div class="fld"><label>Quote (P)</label><input value="${esc(l.quote)}" data-f="quote" data-id="${l.id}" placeholder="2500"></div>
           <div class="fld"><label>Party date</label><input type="date" value="${l.partyDate||''}" data-f="partyDate" data-id="${l.id}"></div>
         </div>
-        ${showLost?`<div class="fld" style="margin-bottom:9px"><label>Lost reason</label><input value="${esc(l.lostReason)}" data-f="lostReason" data-id="${l.id}" placeholder="e.g. price / went elsewhere / no reply"></div>`:""}
+${showLost?`<div class="fld" style="margin-bottom:9px"><label>Lost reason</label><select data-f="lostReason" data-id="${l.id}" class="${l.lostReason?"":"need"}">${pick(LOST_REASONS,l.lostReason)}</select></div>`:""}
         <div class="row2">
           <div class="fld"><label>Last touch</label><input type="date" value="${l.lastTouch||''}" data-f="lastTouch" data-id="${l.id}"></div>
           <div class="fld"><label>Next follow-up</label><input type="date" value="${l.nextFollow||''}" data-f="nextFollow" data-id="${l.id}"></div>
+        </div>
+        <div class="row2">
+          <div class="fld"><label>Deposit due by</label><input type="date" ${off} value="${l.depositDue||''}" data-f="depositDue" data-id="${l.id}"></div>
+          <div class="fld"><label>Paid so far (P)</label><input inputmode="decimal" ${off} value="${esc(l.depositPaid)}" data-f="depositPaid" data-id="${l.id}" placeholder="0"></div>
+        </div>
+        <div class="hint" data-hint="${l.id}">${moneyHint(l)}</div>
+        <div class="row2">
+          <div class="fld"><label>Source</label><select ${off} data-f="source" data-id="${l.id}">${pick(SOURCES,l.source)}</select></div>
+          <div class="fld"><label>Which ad or who referred</label><input ${off} list="adList" value="${esc(l.sourceDetail)}" data-f="sourceDetail" data-id="${l.id}" placeholder="e.g. Jan ad 1" autocomplete="off"></div>
         </div>
         <div class="actrow">
           <button class="btn save" data-act="save" data-id="${l.id}">💾 Save</button>
@@ -512,12 +605,44 @@ function renderList(){
           <button class="btn touch" data-act="touch" data-id="${l.id}">Logged a touch</button>
         </div>
         <div class="actrow">
-          <button class="btn ghost" data-act="booked" data-id="${l.id}">Mark booked ✓</button>
+          ${l.status==="booked"?`<button class="btn ghost" data-act="completed" data-id="${l.id}">Session done ✓</button>`
+            :`<button class="btn ghost" data-act="booked" data-id="${l.id}">Mark booked ✓</button>`}
           <button class="btn del" data-act="del" data-id="${l.id}">Delete</button>
         </div>
       </div>
     </div>`;
   }).join("");
+}
+/* ---------- numbers: counts only, changes nothing ---------- */
+function sourceOf(l){
+  if(SOURCES.includes(l.source))return l.source;
+  if(l.source)return "Other";
+  if(isWeb(l))return "Website";
+  return /\b(ad|ads|ctwa)\b/i.test(l.party+" "+l.details)?"An ad (guessed from notes)":"Not recorded";
+}
+function lostGroup(l){
+  const r=String(l.lostReason||"").trim();
+  if(LOST_REASONS.includes(r))return r;
+  if(!r)return "Not recorded";
+  if(/respon|repl(y|ied|ying)|quiet|got back|unreach|inaccess|disappear/i.test(r))return num(l.quote)?"No reply after quote":"No reply before quote";
+  if(/price|expens/i.test(r))return "Price";
+  if(/fund|budget/i.test(r))return "No budget";
+  if(/icp/i.test(r))return "Not our customer";
+  return "Other (see notes)";
+}
+function renderNumbers(){
+  const won=l=>l.status==="booked"||l.status==="completed", g={};
+  leads.forEach(l=>{const k=sourceOf(l);const x=g[k]=g[k]||{all:[],sub:{}};x.all.push(l);
+    const d=l.sourceDetail.trim();if(d)(x.sub[d]=x.sub[d]||[]).push(l);});
+  const line=(name,a,c)=>{const w=a.filter(won);return `<tr class="${c||""}"><td>${esc(name)}</td><td>${a.length}</td><td>${w.length}</td><td>${Math.round(100*w.length/a.length)}%</td><td>${pula(sumQuotes(w))||"0"}</td></tr>`;};
+  const by=o=>Object.entries(o).sort((a,b)=>(b[1].all||b[1]).length-(a[1].all||a[1]).length);
+  const L=leads.filter(l=>l.status==="lost"), r={};L.forEach(l=>{const k=lostGroup(l);(r[k]=r[k]||[]).push(l);});
+  document.getElementById("numBody").innerHTML=`<h2>Numbers</h2><p>All leads in the CRM. Booked includes completed sessions, and value is the quoted amount.</p>
+    <h3>Where leads come from</h3><table class="nums"><tr><th>Source</th><th>Leads</th><th>Booked</th><th>Rate</th><th>Value</th></tr>
+    ${by(g).map(([k,x])=>line(k,x.all)+by(x.sub).map(([d,a])=>line(d,a,"subrow")).join("")).join("")}</table>
+    <h3>Why leads were lost (${L.length})</h3><table class="nums"><tr><th>Reason</th><th>Leads</th><th>Share</th></tr>
+    ${by(r).map(([k,a])=>`<tr><td>${esc(k)}</td><td>${a.length}</td><td>${Math.round(100*a.length/L.length)}%</td></tr>`).join("")}</table>
+    <p>Older typed reasons are sorted into these groups for counting only. Your wording on the cards is unchanged.</p>`;
 }
 function render(){renderStats();renderChips();renderList();refreshSyncLabel();}
 
@@ -532,20 +657,25 @@ document.body.addEventListener("click",e=>{
   if(chip){if(openId)commitCard(openId);filter=chip.dataset.filter;openId=null;render();return;}
   const b=e.target.closest("[data-act]");if(!b)return;
   const act=b.dataset.act,id=b.dataset.id;
+  if(act==="numbers"){if(openId)commitCard(openId);renderNumbers();document.getElementById("numOverlay").classList.add("on");return;}
   if(act==="toggle"){openId=openId===id?null:id;render();}
   else if(act==="save"){commitCard(id);}
   else if(act==="done"){commitCard(id);const l=find(id);
     if(l&&!l.name&&!l.phone&&!l.party&&!l.details){markDeleted(id);leads=leads.filter(x=>x.id!==id);}
     openId=null;render();}
   else if(act==="touch"){commitCard(id);const l=find(id);l.lastTouch=today();if(l.status==="new")l.status="contacted";
-    l.nextFollow=addDays(TIER_DAYS[l.tier]||4);stamp(l);save();render();}
-  else if(act==="booked"){commitCard(id);const l=find(id);l.status="booked";stamp(l);save();render();}
+    if(l.status==="completed")l.nextFollow=addDays(INVITE_DAYS);
+    else if(l.status==="booked"){const d=l.partyDate&&!badDate(l)?dayBefore(l.partyDate):"";l.nextFollow=d>today()?d:"";}
+    else l.nextFollow=addDays(TIER_DAYS[l.tier]||4);stamp(l);save();render();}
+  else if(act==="booked"||act==="completed"){commitCard(id);const l=find(id);setStatus(l,act);stamp(l);save();render();}
   else if(act==="del"){const l=find(id);if(confirm(`Delete ${l.name||"this lead"}?`)){markDeleted(id);leads=leads.filter(x=>x.id!==id);save();render();}}
 });
 document.body.addEventListener("input",e=>{
   const f=e.target.closest("[data-f]");if(!f)return;const l=find(f.dataset.id);if(!l)return;
+  if(f.tagName==="SELECT")return;   // dropdowns are handled by 'change' below
   if(String(l[f.dataset.f]==null?"":l[f.dataset.f])===f.value)return;
   l[f.dataset.f]=f.value;stamp(l);save();
+  if(f.dataset.f==="quote"||f.dataset.f==="depositPaid"){const h=document.querySelector('[data-hint="'+l.id+'"]');if(h)h.innerHTML=moneyHint(l);}
   // reflect the name in the card header live, without a re-render that would wipe fields
   if(f.dataset.f==="name"){
     const card=f.closest(".lead"); const nm=card&&card.querySelector(".lname");
@@ -553,17 +683,17 @@ document.body.addEventListener("input",e=>{
   }
 });
 document.body.addEventListener("change",e=>{
+  if(drawing)return;
   const f=e.target.closest("[data-f]");if(!f)return;const l=find(f.dataset.id);if(!l)return;
-  // selects on iOS fire 'change' but not 'input' — save the value here so it persists
-  if(String(l[f.dataset.f]==null?"":l[f.dataset.f])===f.value)return;   // already saved by 'input'
-  l[f.dataset.f]=f.value;stamp(l);
-  if(f.dataset.f==="status"&&f.value!=="new"){
-    l.lastTouch=today();
-    if(["contacted","talking","hold"].includes(f.value))l.nextFollow=addDays(TIER_DAYS[l.tier]||4);
-  }
-  save();
-  // status/tier changes affect labels & colours — safe to re-render now that every field saves on input
-  if(f.dataset.f==="status"||f.dataset.f==="tier"){render();}
+  const k=f.dataset.f, was=String(l[k]==null?"":l[k]), val=f.value;
+  if(was===val)return;                       // already saved by 'input'
+  commitQuiet(l.id);                         // keep anything half typed elsewhere on the card
+  l[k]=val;
+  if(k==="status")setStatus(l,val);
+  if(k==="lostReason"&&was&&!LOST_REASONS.includes(was))
+    l.party=(l.party?l.party.replace(/\s+$/,"")+"\n":"")+"Old lost reason: "+was;   // your typed wording moves to the notes
+  stamp(l);save();
+  if(f.tagName==="SELECT")render();
 });
 
 /* ---------- settings ---------- */
@@ -574,6 +704,8 @@ document.getElementById("syncBtn").addEventListener("click",()=>{
   document.getElementById("cfgStatus").textContent=config.url?"Connected.":"Not connected — app is local-only.";
   overlay.classList.add("on");
 });
+document.getElementById("numClose").addEventListener("click",()=>document.getElementById("numOverlay").classList.remove("on"));
+document.getElementById("numOverlay").addEventListener("click",e=>{if(e.target.id==="numOverlay")e.target.classList.remove("on");});
 document.getElementById("cfgClose").addEventListener("click",()=>overlay.classList.remove("on"));
 overlay.addEventListener("click",e=>{if(e.target===overlay)overlay.classList.remove("on");});
 document.getElementById("cfgSave").addEventListener("click",async()=>{
